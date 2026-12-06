@@ -555,12 +555,12 @@ const sendMediaMessage = async (session, receiver, messageBase64 ,mimetype , fil
         logger.info('Sending media message', { receiver: maskJid(receiver), mimetype, filename, hasCaption: !!caption });
         await delay(1000)
 
-        const result = await session.sendMessage(receiver, {
-            document:  Buffer.from(messageBase64, "base64"),
-            mimetype: mimetype,
-            fileName: filename ,
-            caption: caption
-        });
+        const buffer = Buffer.from(messageBase64, "base64");
+        // Images show inline in the chat; everything else is sent as a document.
+        const content = String(mimetype || '').startsWith('image/')
+            ? { image: buffer, mimetype, caption }
+            : { document: buffer, mimetype, fileName: filename, caption };
+        const result = await session.sendMessage(receiver, content);
         sentStore.remember(session.sessionId, result)
 
         logger.info('Media message sent successfully', { receiver: maskJid(receiver), filename, messageId: result?.key?.id });
