@@ -41,6 +41,17 @@ lost (the caller already got `200`). Avoid redeploying while a large batch is be
 
 Run the tests with `npm test`.
 
+## Connection & delivery behaviour
+
+- Baileys is pinned to an exact version (`package-lock.json` is committed) so a rebuild never changes it silently.
+- Sent messages are stored under `<WHATSAPP_SESSIONS_PATH>/sent/` (kept 7 days) so a recipient's phone can ask for a
+  re-send after a restart; without this the recipient sees "Waiting for this message".
+- If WhatsApp logs the linked device out, the session stays listed with `loggedOut: true` in `/session/status/:id`,
+  no QR is generated in the background, and sends return **409** until it is re-linked via `/session/add`.
+- While a session is reconnecting (WhatsApp closes it about every 50 minutes), send requests wait up to 20 s and then
+  return **503** so the caller can retry; queued messages wait up to 2 minutes.
+- Recipient numbers are masked in logs (last 3 digits only).
+
 ## Usage
 
 1. You can start the app by executing `npm run start` or `node .`.

@@ -1,33 +1,20 @@
 import { existsSync, unlinkSync, rmSync, mkdirSync, readdirSync, readFileSync } from 'fs'
 import { join } from 'path'
 import makeWASocket from '@whiskeysockets/baileys'
-import { useMultiFileAuthState, Browsers, DisconnectReason, delay, fetchLatestBaileysVersion } from '@whiskeysockets/baileys'
+import { useMultiFileAuthState, DisconnectReason, delay, fetchLatestBaileysVersion, makeCacheableSignalKeyStore } from '@whiskeysockets/baileys'
+import NodeCache from '@cacheable/node-cache'
 import { toDataURL } from 'qrcode'
 import __dirname from './dirname.js'
 import response from './response.js'
 import logger from './logger.js'
+import { createSentStore } from './sentStore.js'
+import { maskJid } from './maskJid.js'
 
 const sessions = new Map()
 const retries = new Map()
 
-/**
- * Recently sent messages (id -> proto message), so Baileys can re-encrypt and resend them
- * when a recipient's phone fails to decrypt and asks for a retry. Without `getMessage`
- * the recipient stays on "Waiting for this message. This may take a while".
- */
-const SENT_CACHE_MAX = 2000
-const sentMessages = new Map()
-
-const rememberSent = (result) => {
-    const id = result?.key?.id
-    if (!id || !result.message) return
-    sentMessages.set(id, result.message)
-    if (sentMessages.size > SENT_CACHE_MAX) {
-        sentMessages.delete(sentMessages.keys().next().value)
-    }
-}
-
-const getMessage = async (key) => sentMessages.get(key?.id)
+/** عدّاد طلبات إعادة فك التشفير لكل رسالة، مشترك بين إعادات الاتصال حتى لا تتكرر بلا نهاية. */
+const msgRetryCounterCache = new NodeCache({ stdTTL: 60 * 60, useClones: false })
 
 /** مجلد جذر جلسات Baileys — على Railway اربط Volume واضبط WHATSAPP_SESSIONS_PATH=/data/sessions */
 const SESSIONS_ROOT = process.env.WHATSAPP_SESSIONS_PATH
@@ -41,6 +28,9 @@ const sessionsDir = (sessionId = '') => {
 const storeDir = (storeFile = '') => {
     return join(SESSIONS_ROOT, storeFile ? `${storeFile}.json` : '')
 }
+/** الرسائل المرسلة محفوظة على القرص الدائم ليُعاد إرسالها عند طلب جوال المستلم (انظر sentStore.js). */
+const sentStore = createSentStore(SESSIONS_ROOT)
+
 const isSessionExists = (sessionId) => {
     return sessions.has(sessionId)
 }
@@ -93,7 +83,8 @@ const createSession = async (sessionId, isLegacy = false, res = null) => {
     const qrTimeoutMs = parseInt(process.env.QR_TIMEOUT_MS ?? '60000', 10)
 
     const waConfig = {
-        auth: state,
+        // الكاش يسرّع قراءة مفاتيح Signal ويمنع الكتابة المتزامنة المتضاربة على ملفاتها
+        auth: { creds: state.creds, keys: makeCacheableSignalKeyStore(state.keys) },
         printQRInTerminal: false,
         version,
         connectTimeoutMs: 60000,
@@ -101,7 +92,8 @@ const createSession = async (sessionId, isLegacy = false, res = null) => {
         keepAliveIntervalMs: 30000,
         qrTimeout: qrTimeoutMs,
         browser: ['Chrome (Windows)', 'Chrome', '130.0.0.0'],
-        getMessage,
+        msgRetryCounterCache,
+        getMessage: async (key) => sentStore.get(sessionId, key?.id),
     }
 
     /**
@@ -131,6 +123,7 @@ const createSession = async (sessionId, isLegacy = false, res = null) => {
 
     sessions.set(sessionId, {
         ...wa,
+        sessionId,
         isLegacy,
         authenticated: false,
         pairing: true,
@@ -157,7 +150,7 @@ const createSession = async (sessionId, isLegacy = false, res = null) => {
         logger.debug(`Message received for session ${sessionId}`, {
             fromMe: message.key.fromMe,
             type: m.type,
-            remoteJid: message.key.remoteJid
+            remoteJid: maskJid(message.key.remoteJid)
         });
 
         if (!message.key.fromMe && m.type === 'notify') {
@@ -232,19 +225,33 @@ const createSession = async (sessionId, isLegacy = false, res = null) => {
                 });
 
                 if (statusCode === DisconnectReason.loggedOut) {
-                    logger.warn(`Session ${sessionId} was logged out, deleting old creds and retrying for fresh QR`, {
-                        statusCode
-                    });
-
-                    // Delete old (expired) credentials
+                    // بيانات الربط لم تعد صالحة (أُلغي ربط الجهاز): نحذفها في الحالتين
                     deleteSession(sessionId, isLegacy)
-
-                    // Immediately retry - this time with no saved creds, so Baileys will generate a QR code
                     if (responseTimeout) clearTimeout(responseTimeout)
-                    setTimeout(() => {
-                        logger.info(`Retrying session ${sessionId} after loggedOut to get fresh QR`);
-                        createSession(sessionId, isLegacy, res)
-                    }, 500)
+
+                    // طلب ربط جارٍ (/session/add) ومعه بيانات قديمة: نعيد المحاولة مباشرة ليظهر QR جديد
+                    if (res && !res.headersSent) {
+                        logger.warn(`Session ${sessionId} had stale creds, retrying for a fresh QR`, { statusCode });
+                        setTimeout(() => createSession(sessionId, isLegacy, res), 500)
+                        return
+                    }
+
+                    // انفصال الرقم أثناء العمل: لا نولّد QR في الخلفية بلا أحد يمسحه.
+                    // نترك الحالة «يحتاج إعادة ربط» ليراها النظام عبر /session/status، والربط يتم من الشاشة.
+                    logger.error(`Session ${sessionId} was logged out by WhatsApp; it needs to be re-linked by QR`, {
+                        statusCode,
+                        reason: lastDisconnect?.error?.message,
+                    });
+                    sessions.set(sessionId, {
+                        sessionId,
+                        isLegacy,
+                        authenticated: false,
+                        pairing: false,
+                        loggedOut: true,
+                        loggedOutAt: Date.now(),
+                        lastQr: null,
+                        lastQrAt: null,
+                    })
                     return
                 }
 
@@ -367,6 +374,8 @@ const getSessionStatus = (sessionId) => {
         isLegacy: session.isLegacy ?? false,
         connected: session.authenticated === true,
         pairing: session.pairing === true && session.authenticated !== true,
+        loggedOut: session.loggedOut === true,
+        loggedOutAt: session.loggedOutAt ?? null,
         hasQr: !!session.lastQr,
         qrUpdatedAt: session.lastQrAt ?? null,
     }
@@ -499,9 +508,26 @@ const isExists = async (session, jid, isGroup = false) => {
             ;[result] = await session.onWhatsApp(jid)
         }
 
-        return result.exists
-    } catch {
-        return false
+        return Boolean(result?.exists)
+    } catch (error) {
+        // خطأ اتصال لا يعني أن الرقم بلا واتساب: نرفعه ليعود 500 فيعيد النظام المحاولة
+        if (isGroup) return false
+        throw error
+    }
+}
+
+/**
+ * ينتظر اتصال الجلسة (إعادة الاتصال الدورية من واتساب كل ~50 دقيقة تستغرق ثوانٍ).
+ * يعيد الجلسة المتصلة، أو null إن لم تتصل خلال المهلة أو أُلغي ربطها.
+ */
+const waitForConnection = async (sessionId, timeoutMs = 30000) => {
+    const deadline = Date.now() + timeoutMs
+    for (;;) {
+        const session = sessions.get(sessionId)
+        if (!session || session.loggedOut === true) return null
+        if (session.authenticated === true) return session
+        if (Date.now() >= deadline) return null
+        await delay(500)
     }
 }
 
@@ -510,15 +536,15 @@ const isExists = async (session, jid, isGroup = false) => {
  */
 const sendMessage = async (session, receiver, message) => {
     try {
-        logger.info('Sending message', { receiver, messageKeys: Object.keys(message) });
+        logger.info('Sending message', { receiver: maskJid(receiver), messageKeys: Object.keys(message) });
         await delay(1000)
 
         const result = await session.sendMessage(receiver, message)
-        rememberSent(result)
-        logger.info('Message sent successfully', { receiver, messageId: result?.key?.id });
+        sentStore.remember(session.sessionId, result)
+        logger.info('Message sent successfully', { receiver: maskJid(receiver), messageId: result?.key?.id });
         return result
     } catch (error) {
-        logger.error('Failed to send message', { receiver, error: error.message });
+        logger.error('Failed to send message', { receiver: maskJid(receiver), error: error.message });
         return Promise.reject(null) // eslint-disable-line prefer-promise-reject-errors
     }
 }
@@ -526,7 +552,7 @@ const sendMessage = async (session, receiver, message) => {
 // mimetype = 'application/pdf'
 const sendMediaMessage = async (session, receiver, messageBase64 ,mimetype , filename ,caption) => {
     try {
-        logger.info('Sending media message', { receiver, mimetype, filename, hasCaption: !!caption });
+        logger.info('Sending media message', { receiver: maskJid(receiver), mimetype, filename, hasCaption: !!caption });
         await delay(1000)
 
         const result = await session.sendMessage(receiver, {
@@ -535,12 +561,12 @@ const sendMediaMessage = async (session, receiver, messageBase64 ,mimetype , fil
             fileName: filename ,
             caption: caption
         });
-        rememberSent(result)
+        sentStore.remember(session.sessionId, result)
 
-        logger.info('Media message sent successfully', { receiver, filename, messageId: result?.key?.id });
+        logger.info('Media message sent successfully', { receiver: maskJid(receiver), filename, messageId: result?.key?.id });
         return result;
     } catch (error) {
-        logger.error('Failed to send media message', { receiver, filename, error: error.message });
+        logger.error('Failed to send media message', { receiver: maskJid(receiver), filename, error: error.message });
         return Promise.reject(null) // eslint-disable-line prefer-promise-reject-errors
     }
 }
@@ -736,6 +762,7 @@ export {
     fetchParticipatingGroups,
     resolveGroupInvite,
     isExists,
+    waitForConnection,
     sendMessage,
     sendMediaMessage,
     formatPhone,

@@ -1,4 +1,4 @@
-import { getSession, isExists, sendMessage, formatGroup, fetchParticipatingGroups, resolveGroupInvite } from './../whatsapp.js'
+import { isExists, waitForConnection, sendMessage, formatGroup, fetchParticipatingGroups, resolveGroupInvite } from './../whatsapp.js'
 import response from './../response.js'
 
 const getList = async (req, res) => {
@@ -21,7 +21,10 @@ const resolveInvite = async (req, res) => {
 }
 
 const send = async (req, res) => {
-    const session = getSession(res.locals.sessionId)
+    const session = await waitForConnection(res.locals.sessionId, 20000)
+    if (!session) {
+        return response(res, 503, false, 'WhatsApp session is not connected right now. Try again later.', { connected: false })
+    }
     const receiver = formatGroup(req.body.receiver)
     const { message } = req.body
 

@@ -1,24 +1,35 @@
-import { getSession, getChatList, isExists, sendMessage, formatPhone, formatGroup, sendMediaMessage } from './../whatsapp.js'
+import { getChatList, isExists, waitForConnection, sendMessage, formatPhone, formatGroup, sendMediaMessage } from './../whatsapp.js'
 import response from './../response.js'
 import logger from './../logger.js'
+import { maskJid } from './../maskJid.js'
 import { enqueue, setLogger } from './../sendQueue.js'
 
 setLogger(logger)
 
 /**
  * يضع الإرسال في طابور الجلسة (فاصل MIN_SEND_INTERVAL_MS بين الرسائل) ويعود فورًا.
- * نأخذ الجلسة وقت الإرسال الفعلي لأن إعادة الاتصال تستبدل كائن الجلسة.
+ * نأخذ الجلسة وقت الإرسال الفعلي لأن إعادة الاتصال تستبدل كائن الجلسة،
+ * وننتظر حتى دقيقتين إن صادف الإرسال إعادة اتصال دورية بدل أن تضيع الرسالة.
  */
 const queueSend = (sessionId, jid, doSend) =>
     enqueue(
         sessionId,
         async () => {
-            const session = getSession(sessionId)
-            if (!session) throw new Error('Session not found at send time')
+            const session = await waitForConnection(sessionId, 120000)
+            if (!session) throw new Error('Session not connected at send time')
             await doSend(session)
         },
-        { receiver: jid }
+        { receiver: maskJid(jid) }
     )
+
+/** الجلسة المتصلة أو رد 503 (النظام المستدعي يعيد المحاولة لاحقًا). */
+const connectedOr503 = async (res) => {
+    const session = await waitForConnection(res.locals.sessionId, 20000)
+    if (!session) {
+        response(res, 503, false, 'WhatsApp session is not connected right now. Try again later.', { connected: false })
+    }
+    return session
+}
 
 /** Phone or WhatsApp group JID (@g.us). */
 const resolveReceiver = (raw) => {
@@ -38,7 +49,8 @@ const getList = (req, res) => {
 }
 
 const send = async (req, res) => {
-    const session = getSession(res.locals.sessionId)
+    const session = await connectedOr503(res)
+    if (!session) return
     const { jid, isGroup } = resolveReceiver(req.body.receiver)
     const { message } = req.body
 
@@ -60,7 +72,8 @@ const send = async (req, res) => {
 }
 
 const sendMedia = async (req, res) => {
-    const session = getSession(res.locals.sessionId)
+    const session = await connectedOr503(res)
+    if (!session) return
     const { jid, isGroup } = resolveReceiver(req.body.receiver)
     const mimetype = req.body.mimeType
     const filename = req.body.fileName
@@ -85,7 +98,8 @@ const sendMedia = async (req, res) => {
 }
 
 const sendBulk = async (req, res) => {
-    const session = getSession(res.locals.sessionId)
+    const session = await connectedOr503(res)
+    if (!session) return
     const errors = []
     let queued = 0
 
