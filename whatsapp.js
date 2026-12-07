@@ -9,6 +9,9 @@ import response from './response.js'
 import logger from './logger.js'
 import { createSentStore } from './sentStore.js'
 import { maskJid } from './maskJid.js'
+import { configure as configureStatusWebhook, onMessagesUpdate } from './statusWebhook.js'
+
+configureStatusWebhook({ logger })
 
 const sessions = new Map()
 const retries = new Map()
@@ -144,6 +147,9 @@ const createSession = async (sessionId, isLegacy = false, res = null) => {
             // store.chats.insertIfAbsent(...chats) // Store not available
         }
     })
+
+    // تأكيدات الوصول/القراءة للرسائل المرسلة بمرجع من النظام المستدعي (statusWebhook.js)
+    wa.ev.on('messages.update', (updates) => onMessagesUpdate(sessionId, updates))
 
     wa.ev.on('messages.upsert', async (m) => {
         const message = m.messages[0]
@@ -545,7 +551,7 @@ const sendMessage = async (session, receiver, message) => {
         return result
     } catch (error) {
         logger.error('Failed to send message', { receiver: maskJid(receiver), error: error.message });
-        return Promise.reject(null) // eslint-disable-line prefer-promise-reject-errors
+        throw error
     }
 }
 
@@ -567,7 +573,7 @@ const sendMediaMessage = async (session, receiver, messageBase64 ,mimetype , fil
         return result;
     } catch (error) {
         logger.error('Failed to send media message', { receiver: maskJid(receiver), filename, error: error.message });
-        return Promise.reject(null) // eslint-disable-line prefer-promise-reject-errors
+        throw error
     }
 }
 /* // send a reply messagge
