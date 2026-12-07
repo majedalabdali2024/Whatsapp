@@ -51,6 +51,13 @@ Run the tests with `npm test`.
 - While a session is reconnecting (WhatsApp closes it about every 50 minutes), send requests wait up to 20 s and then
   return **503** so the caller can retry; queued messages wait up to 2 minutes.
 - Recipient numbers are masked in logs (last 3 digits only).
+- Pairing by code: `POST /session/pair {id, phone}` starts a fresh session and returns `{code}` (8 characters) to type
+  in WhatsApp → Linked devices → Link with phone number, for users on the same phone. `/session/status/:id` returns
+  `me: {phone, name}` once connected.
+- Status webhook: when a send request carries `ref` and `STATUS_WEBHOOK_URL` + `STATUS_WEBHOOK_SECRET` are set, the
+  service POSTs `{ref, sessionId, status, messageId, error, ts}` with `X-WA-Signature: sha256=<HMAC of the body>`:
+  `sent`/`failed` when the queue actually sends, `delivered`/`read` from WhatsApp receipts (kept in memory for the
+  last 10,000 messages, so receipts that arrive after a restart are not reported). Requests without `ref` are unaffected.
 
 ## Usage
 

@@ -9,6 +9,9 @@ import response from './response.js'
 import logger from './logger.js'
 import { createSentStore } from './sentStore.js'
 import { maskJid } from './maskJid.js'
+import { configure as configureStatusWebhook, onMessagesUpdate } from './statusWebhook.js'
+
+configureStatusWebhook({ logger })
 
 const sessions = new Map()
 const retries = new Map()
@@ -124,6 +127,8 @@ const createSession = async (sessionId, isLegacy = false, res = null) => {
     sessions.set(sessionId, {
         ...wa,
         sessionId,
+        // نفس كائن بيانات الربط الذي تحدّثه Baileys (فيه me: رقم الحساب المربوط واسمه)
+        creds: state.creds,
         isLegacy,
         authenticated: false,
         pairing: true,
@@ -144,6 +149,9 @@ const createSession = async (sessionId, isLegacy = false, res = null) => {
             // store.chats.insertIfAbsent(...chats) // Store not available
         }
     })
+
+    // تأكيدات الوصول/القراءة للرسائل المرسلة بمرجع من النظام المستدعي (statusWebhook.js)
+    wa.ev.on('messages.update', (updates) => onMessagesUpdate(sessionId, updates))
 
     wa.ev.on('messages.upsert', async (m) => {
         const message = m.messages[0]
@@ -376,8 +384,55 @@ const getSessionStatus = (sessionId) => {
         pairing: session.pairing === true && session.authenticated !== true,
         loggedOut: session.loggedOut === true,
         loggedOutAt: session.loggedOutAt ?? null,
+        me: session.authenticated === true ? linkedAccount(session.creds) : null,
         hasQr: !!session.lastQr,
         qrUpdatedAt: session.lastQrAt ?? null,
+    }
+}
+
+/** الرقم المربوط واسمه في واتساب (من creds.me)، لعرض «متصل: الاسم · الرقم» في النظام المستدعي. */
+const linkedAccount = (creds) => {
+    const id = creds?.me?.id
+    if (!id) return null
+    const phone = String(id).split('@')[0].split(':')[0].replace(/\D/g, '')
+    const name = creds?.me?.name && creds.me.name !== '~' ? String(creds.me.name) : (creds?.me?.verifiedName ?? null)
+    return phone ? { phone, name } : null
+}
+
+/**
+ * الربط برمز بدل مسح QR (لمن يفتح النظام من نفس الجوال): يبدأ جلسة جديدة، ينتظر جاهزية الاتصال،
+ * ثم يطلب من واتساب رمزاً من 8 أحرف يكتبه المستخدم في «الأجهزة المرتبطة ← الربط برقم الهاتف».
+ * @returns {Promise<string>} الرمز
+ */
+const requestPairing = async (sessionId, phone, timeoutMs = 30000) => {
+    const digits = String(phone ?? '').replace(/\D/g, '')
+    if (digits.length < 8 || digits.length > 15) {
+        throw Object.assign(new Error('Invalid phone number'), { status: 422 })
+    }
+
+    const current = sessions.get(sessionId)
+    if (current?.authenticated === true) {
+        throw Object.assign(new Error('Session already connected'), { status: 409 })
+    }
+
+    // بداية نظيفة: بيانات ربط قديمة أو QR جارٍ لا تصلح لطلب رمز جديد
+    await forceDeleteSession(sessionId)
+    await delay(400)
+    await createSession(sessionId, false, null)
+
+    // جاهزية الاتصال = أول QR (المقبس فتح وصار يقبل طلب الربط)
+    const deadline = Date.now() + timeoutMs
+    for (;;) {
+        const session = sessions.get(sessionId)
+        if (session?.lastQr && typeof session.requestPairingCode === 'function') {
+            const code = await session.requestPairingCode(digits)
+            logger.info(`Pairing code requested for session ${sessionId}`, { phone: maskJid(digits) })
+            return code
+        }
+        if (Date.now() >= deadline) {
+            throw Object.assign(new Error('WhatsApp did not become ready in time'), { status: 504 })
+        }
+        await delay(500)
     }
 }
 
@@ -545,7 +600,7 @@ const sendMessage = async (session, receiver, message) => {
         return result
     } catch (error) {
         logger.error('Failed to send message', { receiver: maskJid(receiver), error: error.message });
-        return Promise.reject(null) // eslint-disable-line prefer-promise-reject-errors
+        throw error
     }
 }
 
@@ -567,7 +622,7 @@ const sendMediaMessage = async (session, receiver, messageBase64 ,mimetype , fil
         return result;
     } catch (error) {
         logger.error('Failed to send media message', { receiver: maskJid(receiver), filename, error: error.message });
-        return Promise.reject(null) // eslint-disable-line prefer-promise-reject-errors
+        throw error
     }
 }
 /* // send a reply messagge
@@ -758,6 +813,8 @@ export {
     disconnectSession,
     getSessionStatus,
     getSessionQr,
+    requestPairing,
+    linkedAccount,
     getChatList,
     fetchParticipatingGroups,
     resolveGroupInvite,

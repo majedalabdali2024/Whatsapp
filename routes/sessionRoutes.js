@@ -13,6 +13,8 @@ router.get('/qr/:id', controller.qr)
 
 router.post('/add', body('id').notEmpty(), body('isLegacy').notEmpty(), requestValidator, controller.add)
 
+router.post('/pair', body('id').notEmpty(), body('phone').notEmpty(), requestValidator, controller.pair)
+
 router.post('/disconnect/:id', controller.disconnect)
 
 router.delete('/delete/:id', controller.del)

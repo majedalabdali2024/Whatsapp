@@ -3,6 +3,7 @@ import response from './../response.js'
 import logger from './../logger.js'
 import { maskJid } from './../maskJid.js'
 import { enqueue, setLogger } from './../sendQueue.js'
+import { notifyStatus } from './../statusWebhook.js'
 
 setLogger(logger)
 
@@ -10,17 +11,30 @@ setLogger(logger)
  * يضع الإرسال في طابور الجلسة (فاصل MIN_SEND_INTERVAL_MS بين الرسائل) ويعود فورًا.
  * نأخذ الجلسة وقت الإرسال الفعلي لأن إعادة الاتصال تستبدل كائن الجلسة،
  * وننتظر حتى دقيقتين إن صادف الإرسال إعادة اتصال دورية بدل أن تضيع الرسالة.
+ * مع `ref` من المستدعي تُبلَّغ النتيجة الفعلية (sent/failed) عبر statusWebhook.js.
  */
-const queueSend = (sessionId, jid, doSend) =>
+const queueSend = (sessionId, jid, doSend, ref = null) =>
     enqueue(
         sessionId,
         async () => {
-            const session = await waitForConnection(sessionId, 120000)
-            if (!session) throw new Error('Session not connected at send time')
-            await doSend(session)
+            try {
+                const session = await waitForConnection(sessionId, 120000)
+                if (!session) throw new Error('Session not connected at send time')
+                const result = await doSend(session)
+                notifyStatus({ ref, sessionId, status: 'sent', messageId: result?.key?.id ?? null })
+            } catch (error) {
+                notifyStatus({ ref, sessionId, status: 'failed', error: error?.message ?? 'Send failed' })
+                throw error
+            }
         },
-        { receiver: maskJid(jid) }
+        { receiver: maskJid(jid), ref }
     )
+
+/** مرجع الرسالة من المستدعي (معرّف سجل الإرسال عنده)؛ نص قصير آمن فقط. */
+const readRef = (raw) => {
+    const s = String(raw ?? '').trim()
+    return /^[A-Za-z0-9_-]{1,64}$/.test(s) ? s : null
+}
 
 /** الجلسة المتصلة أو رد 503 (النظام المستدعي يعيد المحاولة لاحقًا). */
 const connectedOr503 = async (res) => {
@@ -61,11 +75,12 @@ const send = async (req, res) => {
             return response(res, 400, false, isGroup ? 'The group is not exists.' : 'The receiver number is not exists.')
         }
 
+        const ref = readRef(req.body.ref)
         const { position, etaSeconds } = queueSend(res.locals.sessionId, jid, (s) =>
-            sendMessage(s, jid, { text: message })
+            sendMessage(s, jid, { text: message }), ref
         )
 
-        response(res, 200, true, 'The message has been successfully sent.', { queued: true, position, etaSeconds })
+        response(res, 200, true, 'The message has been successfully sent.', { queued: true, position, etaSeconds, ref })
     } catch {
         response(res, 500, false, 'Failed to send the message.')
     }
@@ -87,11 +102,12 @@ const sendMedia = async (req, res) => {
             return response(res, 400, false, isGroup ? 'The group is not exists.' : 'The receiver number is not exists.')
         }
 
+        const ref = readRef(req.body.ref)
         const { position, etaSeconds } = queueSend(res.locals.sessionId, jid, (s) =>
-            sendMediaMessage(s, jid, message, mimetype, filename, caption)
+            sendMediaMessage(s, jid, message, mimetype, filename, caption), ref
         )
 
-        response(res, 200, true, 'The message has been successfully sent.', { queued: true, position, etaSeconds })
+        response(res, 200, true, 'The message has been successfully sent.', { queued: true, position, etaSeconds, ref })
     } catch {
         response(res, 500, false, 'Failed to send the message.')
     }
@@ -121,7 +137,7 @@ const sendBulk = async (req, res) => {
             }
 
             const text = data.message
-            queueSend(res.locals.sessionId, jid, (s) => sendMessage(s, jid, { text }))
+            queueSend(res.locals.sessionId, jid, (s) => sendMessage(s, jid, { text }), readRef(data.ref))
             queued++
         } catch {
             errors.push(key)

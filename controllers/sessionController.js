@@ -1,4 +1,4 @@
-import { isSessionExists, createSession, getSession, deleteSession, forceDeleteSession, disconnectSession, getSessionStatus, getSessionQr } from './../whatsapp.js'
+import { isSessionExists, createSession, getSession, deleteSession, forceDeleteSession, disconnectSession, getSessionStatus, getSessionQr, requestPairing } from './../whatsapp.js'
 import response from './../response.js'
 
 const find = (req, res) => {
@@ -93,4 +93,16 @@ const del = async (req, res) => {
     response(res, 200, true, 'The session has been successfully deleted.')
 }
 
-export { find, status, qr, add, disconnect, del }
+/** الربط برمز بدل QR: يعيد رمزاً من 8 أحرف يكتبه المستخدم في واتساب. */
+const pair = async (req, res) => {
+    const { id, phone } = req.body
+    try {
+        const code = await requestPairing(String(id), phone)
+        response(res, 200, true, 'Pairing code created.', { code })
+    } catch (error) {
+        const status = [409, 422, 504].includes(error?.status) ? error.status : 500
+        response(res, status, false, error?.message ?? 'Unable to create a pairing code.')
+    }
+}
+
+export { find, status, qr, add, pair, disconnect, del }
