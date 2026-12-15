@@ -95,6 +95,8 @@ const createSession = async (sessionId, isLegacy = false, res = null) => {
         keepAliveIntervalMs: 30000,
         qrTimeout: qrTimeoutMs,
         browser: ['Chrome (Windows)', 'Chrome', '130.0.0.0'],
+        // لا يظهر الرقم «متصل» دائماً، فتبقى إشعارات الجوال تعمل
+        markOnlineOnConnect: false,
         msgRetryCounterCache,
         getMessage: async (key) => sentStore.get(sessionId, key?.id),
     }
@@ -153,36 +155,7 @@ const createSession = async (sessionId, isLegacy = false, res = null) => {
     // تأكيدات الوصول/القراءة للرسائل المرسلة بمرجع من النظام المستدعي (statusWebhook.js)
     wa.ev.on('messages.update', (updates) => onMessagesUpdate(sessionId, updates))
 
-    wa.ev.on('messages.upsert', async (m) => {
-        const message = m.messages[0]
-        logger.debug(`Message received for session ${sessionId}`, {
-            fromMe: message.key.fromMe,
-            type: m.type,
-            remoteJid: maskJid(message.key.remoteJid)
-        });
-
-        if (!message.key.fromMe && m.type === 'notify') {
-            await delay(1000)
-
-            if (isLegacy) {
-                try {
-                    await wa.chatRead(message.key, 1)
-                    logger.debug(`Marked message as read (legacy) for session ${sessionId}`);
-                } catch (error) {
-                    logger.error(`Failed to mark message as read (legacy) for session ${sessionId}`, { error: error.message });
-                }
-
-            } else {
-                try {
-                    await wa.readMessages([message.key])
-                    logger.debug(`Sent read receipt for session ${sessionId}`);
-                } catch (error) {
-                    logger.error(`Failed to send read receipt for session ${sessionId}`, { error: error.message });
-                }
-
-            }
-        }
-    })
+    // لا نرسل «تمت القراءة» للرسائل الواردة: كانت رسائل صاحب الرقم تظهر مقروءة دون أن يفتحها
 
     wa.ev.on('connection.update', async (update) => {
         try {
